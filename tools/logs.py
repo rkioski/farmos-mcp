@@ -3,8 +3,11 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from farmos_client import get_client
+from tools.attachments import add_extras
+from tools.discovery import bundles
 
-# Standard log bundle types in farmOS 3.x
+# Standard log bundle types in farmOS 3.x. Used only as a fallback: the
+# actual list is read from the /api root by tools.discovery.
 LOG_TYPES = [
     "activity",
     "harvest",
@@ -156,17 +159,38 @@ def _normalize_log(resource: dict, included: dict | None = None) -> dict:
     return result
 
 
+def _to_unix(date_str: str, end_of_day: bool = False) -> int:
+    """ISO 8601 date or datetime -> Unix timestamp (date-only values are UTC)."""
+    if "T" not in date_str:
+        date_str = f"{date_str}T23:59:59Z" if end_of_day else f"{date_str}T00:00:00Z"
+    dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
 def _build_date_params(params: dict, date_from: Optional[str], date_to: Optional[str]) -> None:
+    # The log timestamp is stored as a Unix timestamp, and JSON:API compares
+    # filter values against the stored value, so ISO strings do not match.
     if date_from:
-        dt = date_from if "T" in date_from else f"{date_from}T00:00:00Z"
         params["filter[date_from][condition][path]"] = "timestamp"
-        params["filter[date_from][condition][value]"] = dt
+        params["filter[date_from][condition][value]"] = _to_unix(date_from)
         params["filter[date_from][condition][operator]"] = ">="
     if date_to:
-        dt = date_to if "T" in date_to else f"{date_to}T23:59:59Z"
         params["filter[date_to][condition][path]"] = "timestamp"
-        params["filter[date_to][condition][value]"] = dt
+        params["filter[date_to][condition][value]"] = _to_unix(date_to, end_of_day=True)
         params["filter[date_to][condition][operator]"] = "<="
+
+
+def _build_asset_params(params: dict, asset_id: str) -> None:
+    """Match logs that reference the asset as an asset OR as a location."""
+    params["filter[asset_or_location][group][conjunction]"] = "OR"
+    params["filter[by_asset][condition][path]"] = "asset.id"
+    params["filter[by_asset][condition][value]"] = asset_id
+    params["filter[by_asset][condition][memberOf]"] = "asset_or_location"
+    params["filter[by_location][condition][path]"] = "location.id"
+    params["filter[by_location][condition][value]"] = asset_id
+    params["filter[by_location][condition][memberOf]"] = "asset_or_location"
 
 
 # ---------------------------------------------------------------------------
@@ -191,7 +215,8 @@ def get_logs(
         status: 'pending' or 'done'. Omit for both.
         date_from: ISO 8601 date, e.g. '2024-06-01'. Returns logs on or after this date.
         date_to: ISO 8601 date, e.g. '2024-06-30'. Returns logs on or before this date.
-        asset_id: UUID of an asset. Returns only logs referencing it.
+        asset_id: UUID of an asset. Returns logs that reference it either as an
+                  asset or as a location (e.g. a field a seeding took place in).
         limit: Max logs to return (default 20, max 100).
         offset: Pagination offset — only applies when log_type is specified.
 
@@ -205,7 +230,7 @@ def get_logs(
         if status:
             params["filter[status]"] = status
         if asset_id:
-            params["filter[asset.id]"] = asset_id
+            _build_asset_params(params, asset_id)
         _build_date_params(params, date_from, date_to)
 
         if log_type:
@@ -219,7 +244,7 @@ def get_logs(
         # No type specified — query all known types, merge, trim to limit
         params["page[limit]"] = min(limit, 100)
         all_logs: list[dict] = []
-        for t in LOG_TYPES:
+        for t in bundles(client, "log", LOG_TYPES):
             try:
                 result = client.get(f"log/{t}", params=params)
                 all_logs.extend(_normalize_log(r) for r in result.get("data", []))
@@ -237,6 +262,9 @@ def get_logs(
 def get_log(id: str, log_type: Optional[str] = None) -> str:
     """Get a single farmOS log by UUID, including full details and related asset names.
 
+    Also returns the log's 'comments' (oldest first) and attached 'files'
+    (documents and images). Use download_file with a file 'id' to fetch one.
+
     Args:
         id: UUID of the log.
         log_type: Bundle name if known (e.g. 'observation'). Speeds up the lookup —
@@ -247,7 +275,7 @@ def get_log(id: str, log_type: Optional[str] = None) -> str:
     """
     try:
         client = get_client()
-        types_to_try = [log_type] if log_type else LOG_TYPES
+        types_to_try = [log_type] if log_type else bundles(client, "log", LOG_TYPES)
         errors: list[str] = []
 
         for t in types_to_try:
@@ -280,6 +308,7 @@ def get_log(id: str, log_type: Optional[str] = None) -> str:
                 continue
 
             normalized = _normalize_log(data, included)
+            add_extras(client, normalized, "log", t, id, data.get("attributes"))
             if include_errors:
                 normalized["_include_warnings"] = include_errors
                 normalized["_include_used"] = include_used
@@ -329,16 +358,9 @@ def _fetch_log(client, log_type: str, log_id: str) -> str:
 
 
 def _lookup_asset_type(client, asset_id: str) -> str:
-    """Resolve an asset UUID to its bundle type (e.g. 'land', 'plant')."""
-    from tools.assets import ASSET_TYPES
-    for t in ASSET_TYPES:
-        try:
-            result = client.get(f"asset/{t}/{asset_id}")
-            if result.get("data"):
-                return t
-        except Exception:
-            continue
-    raise ValueError(f"Asset {asset_id} not found — cannot determine its type")
+    """Resolve an asset UUID to its bundle type (e.g. 'land', 'plant'). Cached."""
+    from tools.assets import lookup_asset_type
+    return lookup_asset_type(client, asset_id)
 
 
 def _build_asset_rels(client, ids: list[str]) -> list[dict]:
@@ -565,7 +587,8 @@ def update_log(
         is_group_assignment: Update group assignment flag (optional).
         quantities: Replace quantities with new ones. Each dict: 'measure' (e.g.
                     'weight', 'count', 'volume'), 'value', 'label', 'units_uuid',
-                    'type', 'inventory_adjustment'.
+                    'type', 'inventory_adjustment'. The log's previous quantities
+                    are deleted, so pass every quantity the log should keep.
         data: Replace API-only metadata string (optional).
         lot_number: Update lot number (harvest, input, seeding logs).
         purchase_date: Update purchase date ISO 8601 (input, seeding logs).
@@ -620,13 +643,31 @@ def update_log(
             rels["owner"] = {"data": [{"type": "user--user", "id": uid} for uid in owner_ids]}
         if category_ids is not None:
             rels["category"] = {"data": [{"type": "taxonomy_term--log_category", "id": cid} for cid in category_ids]}
+        old_quantities: list[dict] = []
         if quantities is not None:
+            # Remember the current quantities so they can be removed once the
+            # log points at the new ones; otherwise they stay behind unlinked.
+            current = client.get(f"log/{log_type}/{id}").get("data", {})
+            old_quantities = _refs(current.get("relationships", {}).get("quantity", {}).get("data"))
             rels["quantity"] = {"data": _build_qty_rels(client, quantities)}
         if rels:
             payload["relationships"] = rels
 
         client.patch(f"log/{log_type}/{id}", payload)
-        return _fetch_log(client, log_type, id)
+
+        cleanup_warnings: list[str] = []
+        for q in old_quantities:
+            try:
+                client.delete(f"quantity/{q['type']}/{q['id']}")
+            except Exception as e:
+                cleanup_warnings.append(f"could not delete old quantity {q['id']}: {e}")
+
+        result = _fetch_log(client, log_type, id)
+        if cleanup_warnings:
+            data = json.loads(result)
+            data["_cleanup_warnings"] = cleanup_warnings
+            result = json.dumps(data, indent=2)
+        return result
 
     except Exception as e:
         return json.dumps({"error": str(e)})

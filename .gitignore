@@ -5,3 +5,10 @@ __pycache__/
 dist/
 .venv/
 venv/
+
+# Files fetched with the download_file tool
+downloads/
+
+# Local tool settings and OS files (may contain credentials)
+.claude/
+.DS_Store

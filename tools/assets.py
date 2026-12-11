@@ -3,8 +3,12 @@ from datetime import datetime, timezone
 from typing import Optional
 
 from farmos_client import get_client
+from tools.attachments import add_extras
+from tools.discovery import bundles
 
-# Standard asset bundle types in farmOS 3.x
+# Standard asset bundle types in farmOS 3.x. Used only as a fallback: the
+# actual list (including custom types such as 'bee_colony') is read from the
+# /api root by tools.discovery.
 ASSET_TYPES = [
     "animal",
     "compost",
@@ -68,11 +72,41 @@ def _resolve_names(refs: list[dict], included: dict) -> list[dict]:
     return refs
 
 
+# Asset UUID -> bundle, filled from every asset this server sees. Linking a log
+# to an asset needs the bundle (e.g. 'asset--land'), and without the cache each
+# lookup can take one request per asset type.
+_TYPE_CACHE: dict[str, str] = {}
+
+# Most likely bundles first, so uncached lookups usually stop early
+_LOOKUP_ORDER = ["land", "plant", "animal", "equipment", "structure", "material",
+                 "water", "group", "sensor", "product", "compost"]
+
+
+def lookup_asset_type(client, asset_id: str) -> str:
+    """Resolve an asset UUID to its bundle type (e.g. 'land', 'plant')."""
+    cached = _TYPE_CACHE.get(asset_id)
+    if cached:
+        return cached
+    available = bundles(client, "asset", ASSET_TYPES)
+    order = [t for t in _LOOKUP_ORDER if t in available] + [t for t in available if t not in _LOOKUP_ORDER]
+    for t in order:
+        try:
+            result = client.get(f"asset/{t}/{asset_id}")
+            if result.get("data"):
+                _TYPE_CACHE[asset_id] = t
+                return t
+        except Exception:
+            continue
+    raise ValueError(f"Asset {asset_id} not found — cannot determine its type")
+
+
 def _normalize_asset(resource: dict, included: dict | None = None) -> dict:
     attrs = resource.get("attributes", {})
     rels = resource.get("relationships", {})
     asset_type = resource.get("type", "").split("--", 1)[-1]
     inc = included or {}
+    if resource.get("id") and asset_type:
+        _TYPE_CACHE[resource["id"]] = asset_type
 
     parents = _refs(rels.get("parent", {}).get("data"))
     owners = _refs(rels.get("owner", {}).get("data"))
@@ -198,7 +232,7 @@ def get_assets(
         # No type — query all known types, merge, trim
         params["page[limit]"] = min(limit, 100)
         all_assets: list[dict] = []
-        for t in ASSET_TYPES:
+        for t in bundles(client, "asset", ASSET_TYPES):
             try:
                 result = client.get(f"asset/{t}", params=params)
                 all_assets.extend(_normalize_asset(r) for r in result.get("data", []))
@@ -216,6 +250,9 @@ def get_assets(
 def get_asset(id: str, asset_type: Optional[str] = None) -> str:
     """Get a single farmOS asset by UUID, including type-specific fields and resolved names.
 
+    Also returns the asset's 'comments' (oldest first) and attached 'files'
+    (documents and images). Use download_file with a file 'id' to fetch one.
+
     Args:
         id: UUID of the asset.
         asset_type: Bundle if known (e.g. 'land'). Speeds up the lookup.
@@ -225,7 +262,7 @@ def get_asset(id: str, asset_type: Optional[str] = None) -> str:
     """
     try:
         client = get_client()
-        types_to_try = [asset_type] if asset_type else ASSET_TYPES
+        types_to_try = [asset_type] if asset_type else bundles(client, "asset", ASSET_TYPES)
         errors: list[str] = []
 
         for t in types_to_try:
@@ -247,7 +284,9 @@ def get_asset(id: str, asset_type: Optional[str] = None) -> str:
             data = result.get("data")
             if not data:
                 continue
-            return json.dumps(_normalize_asset(data, included), indent=2)
+            normalized = _normalize_asset(data, included)
+            add_extras(client, normalized, "asset", t, id, data.get("attributes"))
+            return json.dumps(normalized, indent=2)
 
         return json.dumps({"error": f"Asset {id} not found", "details": errors})
 
@@ -262,14 +301,10 @@ def get_asset(id: str, asset_type: Optional[str] = None) -> str:
 def _resolve_parent_rels(client, parent_ids: list[str]) -> list[dict]:
     rels = []
     for pid in parent_ids:
-        for t in ASSET_TYPES:
-            try:
-                result = client.get(f"asset/{t}/{pid}")
-                if result.get("data"):
-                    rels.append({"type": f"asset--{t}", "id": pid})
-                    break
-            except Exception:
-                continue
+        try:
+            rels.append({"type": f"asset--{lookup_asset_type(client, pid)}", "id": pid})
+        except ValueError:
+            continue
     return rels
 
 
