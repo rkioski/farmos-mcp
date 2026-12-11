@@ -6,12 +6,24 @@ An [MCP](https://modelcontextprotocol.io) server that runs on your local compute
 
 | Tool | Description |
 |---|---|
-| `get_logs` | List and filter logs by type, status, date range, or asset |
-| `get_log` | Fetch a single log by UUID |
+| `get_logs` | List and filter logs by type, status, date range, or asset (matches the asset whether it is linked as an asset or a location) |
+| `get_log` | Fetch a single log by UUID, including its comments and attached files |
 | `get_assets` | List and filter assets by type, status, or name |
-| `get_asset` | Fetch a single asset by UUID |
-| `create_log` | *(write mode only)* Create a new log |
-| `update_log` | *(write mode only)* Update name, status, or notes on a log |
+| `get_asset` | Fetch a single asset by UUID, including its comments and attached files |
+| `download_file` | Download a file attached to a log or asset (returns PDF text if `pypdf` is installed) |
+| `get_quantities` | List quantities (measurements and inventory adjustments) |
+| `get_terms` | List taxonomy terms (units, log categories, plant types, ...) |
+| `get_plans` / `get_plan` | List plans or fetch one by UUID |
+| `get_users` | List user accounts |
+| `get_farm_info` | Farm name, farmOS version, units system and the connected user |
+| `create_log` / `update_log` | *(write mode only)* Create or update a log |
+| `create_asset` / `update_asset` | *(write mode only)* Create or update an asset |
+| `create_term` / `update_term` | *(write mode only)* Create or update a taxonomy term |
+| `create_plan` / `update_plan` | *(write mode only)* Create or update a plan |
+
+When `update_log` is given `quantities`, it replaces all of the log's quantities and deletes the old ones, so pass every quantity the log should keep.
+
+Failures are returned as MCP tool errors (`isError`), so the client can tell a failed call from an empty result.
 
 ## Prerequisites
 
@@ -38,6 +50,14 @@ git clone https://github.com/rkioski/farmos-mcp
 cd farmos-mcp
 pip install -e .
 ```
+
+To also get the text of PDF attachments from `download_file`, install the optional extra:
+
+```bash
+pip install -e '.[pdf]'
+```
+
+The server requires the MCP Python SDK 1.x (`mcp<2`). Version 2 of the SDK renamed `FastMCP` and changed the server API; this project has not been migrated yet.
 
 Or with [uv](https://docs.astral.sh/uv/):
 
@@ -111,11 +131,17 @@ If you installed with `uv`, replace `"command": "python3"` with `"command": "uv"
 
 ## Enabling write mode
 
-Set `FARMOS_READ_ONLY=false` in your `.env` file or in the `env` block of your Claude Desktop config to enable `create_log` and `update_log`. Use with care — Claude will be able to write to your farmOS.
+Set `FARMOS_READ_ONLY=false` in your `.env` file or in the `env` block of your Claude Desktop config to enable the `create_*` and `update_*` tools. Use with care — Claude will be able to write to your farmOS.
+
+## Keeping credentials private
+
+Put credentials only in `.env` or in the `env` block of your Claude Desktop config. `.env` is ignored by git. So is `.claude/`, because coding agents can save commands that include credentials in `.claude/settings.local.json`. Do not paste passwords or client secrets into commands an agent is allowed to re-run.
+
+Files fetched with `download_file` are saved in `downloads/` (or `FARMOS_DOWNLOAD_DIR`), which is also ignored by git.
 
 ## AI agent instructions
 
-Claude's ability to query your farmOS data depends on how it interprets your requests. The default behavior (e.g. filtering logs by `asset_id`) may miss related logs that appear as locations rather than assets, or logs linked to multiple fields at once.
+Claude's ability to query your farmOS data depends on how it interprets your requests. Filtering logs by `asset_id` matches logs that reference the asset either as an asset or as a location, but a custom instruction file still helps Claude find the right records.
 
 You can improve results significantly by giving Claude a custom instruction file. Create or have the ai agent generate a markdown file describing your farm's structure and preferred query patterns — such as which log types exist on your instance, your field names and UUIDs, and instructions to fetch all log types and filter manually rather than relying on API-level filters. 
 

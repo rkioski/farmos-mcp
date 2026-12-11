@@ -106,6 +106,14 @@ class FarmOSClient:
         url = f"{self.api_url}/{path.lstrip('/')}"
         return self._request("GET", url, params=params).json()
 
+    def get_root(self) -> dict:
+        """GET the /api root, whose 'links' list every resource type on the instance."""
+        return self._request("GET", self.api_url).json()
+
+    def download(self, url: str) -> bytes:
+        """GET a file URL (e.g. /system/files/...) with the bearer token and return its bytes."""
+        return self._request("GET", url, extra_headers={"Accept": "*/*"}, follow_redirects=True).content
+
     def post(self, path: str, payload: dict) -> dict:
         url = f"{self.api_url}/{path.lstrip('/')}"
         return self._request("POST", url, extra_headers={"Content-Type": "application/vnd.api+json"}, json={"data": payload}).json()
@@ -113,6 +121,10 @@ class FarmOSClient:
     def patch(self, path: str, payload: dict) -> dict:
         url = f"{self.api_url}/{path.lstrip('/')}"
         return self._request("PATCH", url, extra_headers={"Content-Type": "application/vnd.api+json"}, json={"data": payload}).json()
+
+    def delete(self, path: str) -> None:
+        url = f"{self.api_url}/{path.lstrip('/')}"
+        self._request("DELETE", url)
 
 
 # ------------------------------------------------------------------

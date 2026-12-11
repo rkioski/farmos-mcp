@@ -1,4 +1,8 @@
+import functools
+import json
+
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 
 from farmos_client import is_read_only
 from tools.logs import get_log, get_logs
@@ -8,20 +12,48 @@ from tools.plans import get_plan, get_plans
 from tools.users import get_users
 from tools.farm import get_farm_info
 from tools.quantities import get_quantities
+from tools.attachments import download_file
 
 mcp = FastMCP("farmOS")
 
+
+def _flag_errors(fn):
+    """Turn a tool's {"error": ...} result into a real MCP tool error.
+
+    The tool functions return JSON strings and report failures as
+    {"error": ...}. Raising ToolError marks the result with isError, so the
+    client sees a failure instead of what looks like a successful call.
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        result = fn(*args, **kwargs)
+        if isinstance(result, str) and result.lstrip().startswith('{"error"'):
+            try:
+                data = json.loads(result)
+            except ValueError:
+                return result
+            if isinstance(data, dict) and "error" in data:
+                raise ToolError(result)
+        return result
+    return wrapper
+
+
+def _add(fn):
+    mcp.add_tool(_flag_errors(fn))
+
+
 # --- Read tools (always registered) ---
-mcp.add_tool(get_logs)
-mcp.add_tool(get_log)
-mcp.add_tool(get_assets)
-mcp.add_tool(get_asset)
-mcp.add_tool(get_terms)
-mcp.add_tool(get_plans)
-mcp.add_tool(get_plan)
-mcp.add_tool(get_users)
-mcp.add_tool(get_farm_info)
-mcp.add_tool(get_quantities)
+_add(get_logs)
+_add(get_log)
+_add(get_assets)
+_add(get_asset)
+_add(get_terms)
+_add(get_plans)
+_add(get_plan)
+_add(get_users)
+_add(get_farm_info)
+_add(get_quantities)
+_add(download_file)
 
 # --- Write tools (only when FARMOS_READ_ONLY=false) ---
 if not is_read_only():
@@ -29,14 +61,14 @@ if not is_read_only():
     from tools.assets import create_asset, update_asset
     from tools.terms import create_term, update_term
     from tools.plans import create_plan, update_plan
-    mcp.add_tool(create_log)
-    mcp.add_tool(update_log)
-    mcp.add_tool(create_asset)
-    mcp.add_tool(update_asset)
-    mcp.add_tool(create_term)
-    mcp.add_tool(update_term)
-    mcp.add_tool(create_plan)
-    mcp.add_tool(update_plan)
+    _add(create_log)
+    _add(update_log)
+    _add(create_asset)
+    _add(update_asset)
+    _add(create_term)
+    _add(update_term)
+    _add(create_plan)
+    _add(update_plan)
 
 
 # ---------------------------------------------------------------------------

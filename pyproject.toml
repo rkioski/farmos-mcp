@@ -5,10 +5,16 @@ description = "MCP server for farmOS — gives Claude access to your farm data"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-    "mcp[cli]>=1.0.0",
-    "httpx>=0.27.0",
+    # MCP Python SDK 2.x renamed FastMCP and rewrote the server API.
+    # Stay on 1.x until server.py is migrated.
+    "mcp[cli]>=1.9.0,<2",
+    "httpx>=0.27.0,<1",
     "python-dotenv>=1.0.0",
 ]
+
+[project.optional-dependencies]
+# Lets download_file return the text of PDF attachments
+pdf = ["pypdf>=4.0"]
 
 [project.urls]
 Homepage = "https://github.com/rkioski/farmos-mcp"
